@@ -20,7 +20,8 @@
 'use strict';
 
 module.exports.name = 'dsh-message-rewrite';
-// webServer：自挂 /dsh-rewrite；connection：requestRejection 鉴权；agents：rewrite 业务
+// webServer：自挂 /dsh-rewrite（0.2.3 起默认 auth=required，进 handler 前已鉴权）；
+// connection：仅 0.2.2 及更早用 requestRejection 补一层；agents：rewrite 业务
 module.exports.inject = ['connection', 'agents', 'webServer'];
 
 function messageIdOf(value) {
@@ -483,21 +484,31 @@ module.exports.apply = function apply(ctx) {
   // DSH 0.1.5-rc.1 实测：connection.rpc.handle 在 loader fiber 下 this.ctx
   // 未绑定到调用方（仍是 connection 插件自己的 fiber），随后 owner.webServer
   // 抛 cannot get property "webServer" without inject——即便本插件已 inject webServer。
-  // 因此改为与 session-unarchive 相同：直接 ctx.webServer.register，自行鉴权 + RPC 信封。
+  // 因此改为与 session-unarchive 相同：直接 ctx.webServer.register + RPC 信封。
+  //
+  // DSH 0.2.3 删了 connection.requestRejection。webServer.register 省略 auth 时
+  // 默认 required，未登录请求在进 handler 之前就被 401/403。再调用已删除的
+  // requestRejection 会抛错，webserver 把异常收成无正文的 400，客户端 list
+  // 失败，编辑按钮永远挂不上。0.2.2 及更早仍保留该方法，继续用它补一层。
   const webServer = ctx.get('webServer');
   if (!webServer) {
     console.error('[dsh-message-rewrite] webServer unavailable，rewrite 功能不可用');
     return;
   }
+  const rejectIfUnauthenticated = typeof ctx.connection?.requestRejection === 'function'
+    ? ctx.connection.requestRejection.bind(ctx.connection)
+    : null;
   ctx.effect(() => webServer.register({
     kind: 'prefix',
     path: '/dsh-rewrite',
     handler: async (req, res) => {
-      const rejection = ctx.connection.requestRejection(req);
-      if (rejection !== undefined) {
-        res.writeHead(rejection);
-        res.end(rejection === 401 ? 'unauthorized' : 'forbidden');
-        return;
+      if (rejectIfUnauthenticated) {
+        const rejection = rejectIfUnauthenticated(req);
+        if (rejection !== undefined) {
+          res.writeHead(rejection);
+          res.end(rejection === 401 ? 'unauthorized' : 'forbidden');
+          return;
+        }
       }
       if (req.method !== 'POST') {
         res.writeHead(404);
